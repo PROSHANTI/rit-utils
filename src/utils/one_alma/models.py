@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -144,6 +145,21 @@ def format_cents(value: int | None) -> str:
     return f"{Decimal(value) / 100:,.2f}".replace(",", " ").replace(".", ",")
 
 
+GIVEN_NAMES = frozenset("""
+    ада александр александра алексей алена алина алиса алла альбина анастасия анна антон
+    антонина ася валентина валерия варвара вера вероника виктор виктория виолетта виталий
+    владимир галина галя дарья даша диана дмитрий ева евгения екатерина елена елизавета
+    жанна злата зоя инга инна ира ирина карина катя кира кристина ксения лариса лейла
+    лена лера лиза лилия люба любовь людмила маргарита марина мария маша милана надежда
+    наталия наталья наташа ника олеся ольга оксана оля полина римма роза света светлана
+    сергей софия софья стелла тамара татьяна ульяна юлия юля яна ярослава
+    """.split())
+
+
+def payment_customer_key(customer: str) -> str:
+    return " ".join(customer.casefold().replace("ё", "е").split())
+
+
 @dataclass(frozen=True, slots=True)
 class Sale:
     id: int
@@ -154,6 +170,18 @@ class Sale:
     price_cents: int | None
     created_at: datetime
     cancelled_at: datetime | None
+    paid: bool = False
+    payment_group: str | None = None
+
+    def summary_group(self, known_groups: Mapping[str, str]) -> str:
+        key = payment_customer_key(self.customer)
+        if key == "клиника":
+            return "clinic"
+        if key == "1":
+            return "group-one"
+        if self.payment_group:
+            return self.payment_group
+        return known_groups.get(key, "first-name" if not key or key in GIVEN_NAMES else "surname")
 
     @property
     def amount_cents(self) -> int | None:

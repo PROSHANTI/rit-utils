@@ -62,6 +62,8 @@ class TestApplicationRoutes:
             ("/one_alma/products/{product_id}/history", "GET"),
             ("/one_alma/sales/{sale_id}/cancel", "POST"),
             ("/one_alma/sales", "GET"),
+            ("/one_alma/sales/summary", "GET"),
+            ("/one_alma/sales/{sale_id}/payment", "POST"),
             ("/one_alma/sales/pdf", "GET"),
             ("/one_alma/products/{product_id}/writeoffs", "POST"),
             ("/one_alma/writeoffs/{writeoff_id}/cancel", "POST"),
@@ -88,10 +90,10 @@ class TestApplicationRoutes:
             ("/inventory/pdf", "GET"),
         }
 
-        assert len(router_routes) == 43
-        assert len(application_routes) == 43
-        assert {(route.path, method) for route in router_routes for method in route.methods} == expected_pairs
-        assert {(route.path, method) for route in application_routes for method in route.methods} == expected_pairs
+        for routes in (router_routes, application_routes):
+            pairs = [(route.path, method) for route in routes for method in route.methods]
+            assert len(pairs) == len(expected_pairs)
+            assert set(pairs) == expected_pairs
 
     def test_endpoint_methods_are_bound_without_self_query_parameter(self):
         routes = [route for route in application.routes.router.routes if isinstance(route, APIRoute)]

@@ -1,0 +1,16 @@
+<dialog id="sales-summary-dialog" class="inventory-dialog sales-summary" aria-labelledby="sales-summary-heading">
+    <div class="dialog-heading">
+        <h2 id="sales-summary-heading">Сводка продаж</h2>
+        <button type="button" class="close-dialog" data-summary-close aria-label="Закрыть сводку продаж">×</button>
+    </div>
+    <div class="summary-tabs" role="tablist" aria-label="Группы покупателей">
+        <button type="button" id="summary-overview" role="tab" data-group="overview" aria-selected="true" aria-controls="sales-summary-content">Сводка</button>
+        <button type="button" id="summary-clinic" role="tab" data-group="clinic" aria-selected="false" aria-controls="sales-summary-content" tabindex="-1">Клиника</button>
+        <button type="button" id="summary-group-one" role="tab" data-group="group-one" aria-selected="false" aria-controls="sales-summary-content" tabindex="-1">Группа 1</button>
+        <button type="button" id="summary-first-name" role="tab" data-group="first-name" aria-selected="false" aria-controls="sales-summary-content" tabindex="-1">По именам</button>
+        <button type="button" id="summary-surname" role="tab" data-group="surname" aria-selected="false" aria-controls="sales-summary-content" tabindex="-1">По фамилиям</button>
+    </div>
+    <p id="sales-summary-message" class="summary-message" role="status"></p>
+    <button type="button" class="secondary-button" data-summary-retry hidden>Повторить загрузку</button>
+    <section id="sales-summary-content" role="tabpanel" aria-labelledby="summary-overview" tabindex="0"></section>
+</dialog>

@@ -632,6 +632,12 @@
         salesHistoryDialog.showModal(); loadSales();
     });
 
+    window.OneAlmaSalesSummary?.mount({
+        opener: document.getElementById('sales-summary'),
+        dialog: document.getElementById('sales-summary-dialog'),
+        api, csrfToken, errorMessage,
+    });
+
     container.querySelectorAll('[data-close]').forEach(button => {
         button.addEventListener('click', () => { if (!busy) button.closest('dialog').close(); });
     });

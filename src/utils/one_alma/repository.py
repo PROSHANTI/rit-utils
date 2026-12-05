@@ -119,6 +119,17 @@ class InventoryRepository:
         logger.info("Отменена продажа OneAlma: %s", sale_id)
         return inventory
 
+    def set_sale_payment(self, sale_id: int, paid: bool) -> None:
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute(
+                """UPDATE one_alma_sales SET paid=?,payment_updated_at=?
+                   WHERE id=? AND cancelled_at IS NULL""",
+                (int(paid), datetime.now(UTC).isoformat(), sale_id),
+            )
+            if updated.rowcount != 1:
+                raise LookupError("Активная продажа не найдена.")
+
     def record_writeoff(self, product_id: int, quantity: int, comment: str, request_id: str) -> Inventory:
         if type(quantity) is not int or not 1 <= quantity <= 1000:
             raise ValueError("Укажите целое количество от 1 до 1000.")
@@ -493,7 +504,10 @@ class InventoryRepository:
                 price_cents INTEGER CHECK(price_cents >= 0),
                 created_at TEXT NOT NULL,
                 cancelled_at TEXT,
-                request_id TEXT NOT NULL UNIQUE
+                request_id TEXT NOT NULL UNIQUE,
+                paid INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
+                payment_group TEXT CHECK (payment_group IN ('clinic', 'group-one', 'first-name', 'surname')),
+                payment_updated_at TEXT
             );
             CREATE TABLE IF NOT EXISTS one_alma_sale_units (
                 sale_id INTEGER NOT NULL REFERENCES one_alma_sales(id),
@@ -540,6 +554,16 @@ class InventoryRepository:
             if "written_off" not in unit_columns:
                 connection.execute("""ALTER TABLE product_units ADD COLUMN written_off INTEGER NOT NULL DEFAULT 0
                     CHECK (written_off IN (0, 1) AND (written_off=0 OR sold=0))""")
+            sale_columns = {row["name"] for row in connection.execute("PRAGMA table_info(one_alma_sales)")}
+            if "paid" not in sale_columns:
+                connection.execute(
+                    "ALTER TABLE one_alma_sales ADD COLUMN paid INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1))"
+                )
+            if "payment_group" not in sale_columns:
+                connection.execute("""ALTER TABLE one_alma_sales ADD COLUMN payment_group TEXT
+                    CHECK (payment_group IN ('clinic', 'group-one', 'first-name', 'surname'))""")
+            if "payment_updated_at" not in sale_columns:
+                connection.execute("ALTER TABLE one_alma_sales ADD COLUMN payment_updated_at TEXT")
             history_columns = {row["name"] for row in connection.execute("PRAGMA table_info(one_alma_history)")}
             if "writeoff_id" not in history_columns:
                 connection.execute(
@@ -680,6 +704,8 @@ class InventoryRepository:
                 row["price_cents"],
                 datetime.fromisoformat(row["created_at"]),
                 datetime.fromisoformat(row["cancelled_at"]) if row["cancelled_at"] else None,
+                paid=bool(row["paid"]),
+                payment_group=row["payment_group"],
             )
             for row in connection.execute("SELECT * FROM one_alma_sales ORDER BY id")
         )

@@ -11,7 +11,7 @@ from fastapi.templating import Jinja2Templates
 
 from .excel_import import ExcelProductImporter
 from .expiry import get_expiry_info
-from .models import COLUMNS, Inventory, NewProduct, format_cents, product_key
+from .models import COLUMNS, Inventory, NewProduct, format_cents, payment_customer_key, product_key
 from .pdf_export import InventoryPdfExporter, SalesPdfExporter
 from .repository import InventoryRepository
 
@@ -107,6 +107,49 @@ class OneAlmaHandler:
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    def sales_summary(self) -> Response:
+        try:
+            inventory = self.repository.snapshot()
+        except sqlite3.Error:
+            logger.exception("Не удалось прочитать сводку продаж OneAlma")
+            raise HTTPException(status_code=503, detail="Сводка продаж временно недоступна.") from None
+        moscow = ZoneInfo("Europe/Moscow")
+        known_groups = {
+            payment_customer_key(sale.customer): sale.payment_group
+            for sale in inventory.sales
+            if sale.payment_group is not None and sale.customer.strip()
+        }
+        return JSONResponse(
+            {
+                "sales": [
+                    {
+                        "id": sale.id,
+                        "number": number,
+                        "buyer": sale.customer,
+                        "product": sale.cells[2],
+                        "quantity": sale.quantity,
+                        "unitCents": sale.price_cents,
+                        "date": sale.created_at.astimezone(moscow).date().isoformat(),
+                        "paid": sale.paid,
+                        "group": sale.summary_group(known_groups),
+                    }
+                    for number, sale in reversed(inventory.numbered_sales)
+                ],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def set_sale_payment(self, request: Request, sale_id: int, paid: bool, csrf_token: str) -> Response:
+        self._check_csrf(request, csrf_token)
+        try:
+            self.repository.set_sale_payment(sale_id, paid)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except sqlite3.Error:
+            logger.exception("Не удалось обновить оплату OneAlma: продажа %s", sale_id)
+            raise HTTPException(status_code=503, detail="Не удалось сохранить статус оплаты. Попробуйте позже.") from None
+        return JSONResponse({"paid": paid}, headers={"Cache-Control": "no-store"})
 
     def _sale_change(self, operation: Callable[[], Inventory]) -> Response:
         try:
