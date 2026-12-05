@@ -137,9 +137,11 @@
             balances.set(key, entry);
         }
         const sortNames = new Intl.Collator('ru');
-        return [...balances.values()].sort((a, b) => a.debt === b.debt
-            ? sortNames.compare(a.label, b.label)
-            : a.debt > b.debt ? -1 : 1);
+        return [...balances.values()]
+            .filter(({debt}) => debt > 0n)
+            .sort((a, b) => a.debt === b.debt
+                ? sortNames.compare(a.label, b.label)
+                : a.debt > b.debt ? -1 : 1);
     }
 
     class SalesSummary {
@@ -283,7 +285,7 @@
             label.append(select);
             toolbar.append(element('p', `Показано ${number(visible.length)} из ${number(sales.length)} продаж`), label);
             this.content.append(toolbar);
-            if (named && sales.length) this.renderBuyerBalances(sales);
+            if (named) this.renderBuyerBalances(sales);
 
             const columns = [['№', 'summary-number'], ['Дата', '']];
             if (named) columns.push(['Покупатель', '']);
@@ -301,11 +303,13 @@
         }
 
         renderBuyerBalances(sales) {
+            const balances = buyerBalances(sales);
+            if (!balances.length) return;
             const breakdown = element('details', null, 'summary-breakdown');
             const list = element('ul');
-            for (const {label, debt} of buyerBalances(sales)) {
+            for (const {label, debt} of balances) {
                 const item = element('li');
-                item.append(element('span', label), element('strong', formatMoney(debt), debt > 0n ? 'summary-debt' : ''));
+                item.append(element('span', label), element('strong', formatMoney(debt), 'summary-debt'));
                 list.append(item);
             }
             breakdown.append(element('summary', 'Остаток по покупателям'), list);

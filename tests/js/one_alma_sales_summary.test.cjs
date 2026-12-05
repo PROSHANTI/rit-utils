@@ -117,6 +117,7 @@ test('status changes by stable sale ID, uses CSRF, updates the totals and preser
     assert.equal(status.value, 'false');
     assert.ok(ui.results.textContent.includes('<img src=x onerror=alert(1)>'));
     assert.equal(ui.results.querySelectorAll('.summary-product').length, 1);
+    assert.ok(ui.results.querySelector('.summary-breakdown'));
     status.value = 'true';
     await status.emit('change');
 
@@ -125,8 +126,29 @@ test('status changes by stable sale ID, uses CSRF, updates the totals and preser
     assert.equal(ui.calls[1].options.body.get('csrf_token'), 'test-csrf');
     assert.equal(ui.calls[1].options.body.get('paid'), 'true');
     assert.equal(ui.results.querySelector('.summary-payment').value, 'true');
+    assert.equal(ui.results.querySelector('.summary-breakdown'), undefined);
     assert.deepEqual(ui.results.querySelectorAll('.summary-card').map(card => card.children[1].textContent),
         ['160,50 ₽', '160,50 ₽', '0,00 ₽', '2 шт.']);
+});
+
+test('buyer balances show only positive debt and combine different cases of the same name', async () => {
+    const sales = [
+        {...sale, buyer: 'Анна'},
+        {...sale, id: 46, number: 3, buyer: 'АННА', unitCents: 500, quantity: 1},
+        {...sale, id: 47, number: 4, buyer: 'Анна', paid: true},
+        {...sale, id: 48, number: 5, buyer: 'Ольга', paid: true},
+        {...sale, id: 49, number: 6, buyer: 'Мария', unitCents: 0},
+        {...sale, id: 50, number: 7, buyer: 'Елена', unitCents: null},
+    ];
+    const ui = setup([{sales}]);
+
+    ui.opener.emit('click');
+    await complete();
+    ui.tabs['first-name'].emit('click');
+
+    const balances = ui.results.querySelector('.summary-breakdown').children[1].children;
+    assert.deepEqual(balances.map(row => row.children.map(cell => cell.textContent)), [['Анна', '165,50 ₽']]);
+    assert.equal(ui.results.querySelectorAll('.summary-payment').length, sales.length);
 });
 
 test('a failed payment keeps the last confirmed debt, and opening again reloads data', async () => {
