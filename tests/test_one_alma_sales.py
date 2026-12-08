@@ -11,7 +11,7 @@ from pypdf import PdfReader
 
 from src.main import application
 from src.utils.one_alma.models import NewProduct
-from src.utils.one_alma.pdf_export import InventoryPdfExporter
+from src.utils.one_alma.pdf_export import SalesPdfExporter
 from src.utils.one_alma.repository import InventoryRepository
 
 
@@ -43,6 +43,141 @@ def product(repository, item):
 
 def sell(repository, product, quantity=1, customer="Макс", price="79,99", request_id=None):
     return repository.record_sale(product.id, quantity, customer, price, request_id or str(uuid4()))
+
+
+@pytest.fixture
+def mixed_sales(repository, product):
+    cancelled = sell(repository, product, 2, "Отменённый покупатель", "999,99").sales[-1]
+    repository.cancel_sale(cancelled.id)
+    cancelled_unpriced = sell(repository, product, customer="Отменённый без цены", price="").sales[-1]
+    repository.cancel_sale(cancelled_unpriced.id)
+    paid = sell(repository, product, 2, "Анна & <компания>", "80,25").sales[-1]
+    free = sell(repository, product, customer="Без оплаты", price="0").sales[-1]
+    unpriced = sell(repository, product, customer="Цена не указана", price="").sales[-1]
+    return cancelled, cancelled_unpriced, paid, free, unpriced
+
+
+def test_sales_history_only_lists_active_receipts_and_matching_totals(web, repository, mixed_sales):
+    client, _ = web
+    before = repository.snapshot()
+    cancelled, cancelled_unpriced, paid, free, unpriced = mixed_sales
+
+    response = client.get("/one_alma/sales")
+
+    data = response.json()
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert [sale["id"] for sale in data["sales"]] == [unpriced.id, free.id, paid.id]
+    assert [sale["number"] for sale in data["sales"]] == [3, 2, 1]
+    assert data["sold"] == sum(sale["quantity"] for sale in data["sales"]) == 4
+    assert data["amount"] == "160,50" and data["unpriced"] == 1
+    assert [sale["price"] for sale in data["sales"]] == ["—", "0,00", "80,25"]
+    assert all(sale["cancelled_at"] is None and sale["can_cancel"] for sale in data["sales"])
+    assert [sale.id for sale in before.sales if sale.cancelled_at] == [cancelled.id, cancelled_unpriced.id]
+    assert repository.snapshot() == before
+
+
+def test_cancelling_sale_removes_receipt_and_totals_but_keeps_audit(web, repository, mixed_sales, product):
+    client, csrf = web
+    sale = mixed_sales[2]
+
+    cancelled = client.post(f"/one_alma/sales/{sale.id}/cancel", data={"csrf_token": csrf})
+    data = client.get("/one_alma/sales").json()
+    audit = client.get(f"/one_alma/products/{product.id}/history").json()
+
+    assert cancelled.status_code == 200
+    assert sale.id not in [receipt["id"] for receipt in data["sales"]]
+    assert [receipt["number"] for receipt in data["sales"]] == [2, 1]
+    assert data["sold"] == 2 and data["amount"] == "0,00" and data["unpriced"] == 1
+    assert any(entry["sale_id"] == sale.id and entry["cancelled"] for entry in audit["entries"])
+    assert any(entry["values"][2] == f"Отмена продажи #{sale.id}" for entry in audit["entries"])
+    saved = InventoryRepository(repository.database).snapshot()
+    assert next(receipt for receipt in saved.sales if receipt.id == sale.id).cancelled_at is not None
+
+
+def test_sales_pdf_only_contains_active_receipts_and_matching_totals(web, repository, mixed_sales):
+    client, _ = web
+    before = repository.snapshot()
+
+    response = client.get("/one_alma/sales/pdf")
+
+    text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(response.content)).pages)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert "Продано: 4 шт. Сумма: 160,50 ₽." in text
+    assert [int(value) for value in re.findall(r"Продажа #(\d+)", text)] == [3, 2, 1]
+    assert "Анна & <компания>" in text and "Без оплаты" in text and "Цена не указана" in text
+    assert "Отменённый" not in text and "Отменена" not in text and "999,99" not in text
+    assert repository.snapshot() == before
+
+
+@pytest.mark.parametrize("cancel_index", [2, 3, 4])
+def test_sale_after_cancellation_gets_next_display_number_without_changing_ids(
+    web, repository, product, mixed_sales, cancel_index
+):
+    client, _ = web
+    cancelled = mixed_sales[cancel_index]
+    repository.cancel_sale(cancelled.id)
+    before = repository.snapshot()
+
+    created = sell(repository, product, customer="Следующая продажа").sales[-1]
+    data = client.get("/one_alma/sales").json()
+
+    assert data["sales"][0]["id"] == created.id == 6
+    assert data["sales"][0]["number"] == len(before.active_sales) + 1 == 3
+    assert [receipt["number"] for receipt in data["sales"]] == [3, 2, 1]
+    assert cancelled.id not in [receipt["id"] for receipt in data["sales"]]
+    after = repository.snapshot()
+    assert after.sales[:-1] == before.sales
+    assert [sale.id for sale in after.sales] == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("sale_index,display_number", [(2, 1), (3, 2), (4, 3)])
+def test_single_sale_pdf_uses_number_from_full_history(web, repository, mixed_sales, sale_index, display_number):
+    client, _ = web
+    sale = mixed_sales[sale_index]
+    before = repository.snapshot()
+
+    response = client.get(f"/one_alma/sales/pdf?sale_id={sale.id}")
+
+    reader = PdfReader(BytesIO(response.content))
+    text = "\n".join(page.extract_text() for page in reader.pages)
+    assert response.status_code == 200
+    assert f'filename="one_alma_sale_{display_number}.pdf"' in response.headers["content-disposition"]
+    assert re.findall(r"Продажа #(\d+)", text) == [str(display_number), str(display_number)]
+    assert sale.customer in text
+    assert repository.snapshot() == before
+
+
+@pytest.mark.parametrize("with_cancelled_sale", [False, True])
+def test_empty_and_fully_cancelled_sales_history_and_pdf_are_empty(web, repository, product, with_cancelled_sale):
+    client, _ = web
+    if with_cancelled_sale:
+        sale = sell(repository, product).sales[-1]
+        repository.cancel_sale(sale.id)
+    before = repository.snapshot()
+
+    response = client.get("/one_alma/sales")
+    pdf = client.get("/one_alma/sales/pdf")
+
+    text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(pdf.content)).pages)
+    assert response.status_code == pdf.status_code == 200
+    assert response.json() == {"sales": [], "sold": 0, "amount": "0,00", "unpriced": 0}
+    assert "Продано: 0 шт. Сумма: 0,00 ₽." in text and "Продаж пока нет." in text
+    assert "Продажа #" not in text and "Отменена" not in text
+    assert repository.snapshot() == before
+
+
+def test_deleted_product_does_not_hide_its_active_sale(web, repository, product):
+    client, _ = web
+    sale = sell(repository, product).sales[-1]
+    repository.delete_products([product.id])
+
+    response = client.get("/one_alma/sales")
+    pdf = client.get(f"/one_alma/sales/pdf?sale_id={sale.id}")
+
+    assert response.status_code == pdf.status_code == 200
+    assert [receipt["id"] for receipt in response.json()["sales"]] == [sale.id]
+    assert response.json()["sales"][0]["can_cancel"] is False
+    assert f"Продажа #{sale.id}" in PdfReader(BytesIO(pdf.content)).pages[0].extract_text()
 
 
 def test_sale_preserves_products_prices_ids_and_uses_editable_price(repository, product):
@@ -260,7 +395,12 @@ def test_migration_preserves_existing_rows_sales_and_showcase(tmp_path):
     assert first.sold == 2 and first.total == 5 and first.showcase_quantity == 2
     assert first.sales == first.history == ()
     with sqlite3.connect(path) as connection:
-        assert {table: connection.execute(f"SELECT * FROM {table} ORDER BY id").fetchall() for table in before} == before
+        assert connection.execute("SELECT * FROM products ORDER BY id").fetchall() == before["products"]
+        assert (
+            connection.execute("SELECT id,product_id,number,sold FROM product_units ORDER BY id").fetchall()
+            == before["product_units"]
+        )
+        assert first.written_off == 0
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
@@ -281,6 +421,7 @@ def test_sale_history_cancel_endpoints_and_pdf(web, repository, product):
     sale = repository.snapshot().sales[-1]
     cancelled = client.post(f"/one_alma/sales/{sale.id}/cancel", data={"csrf_token": csrf})
     pdf = client.get("/one_alma/pdf?sort=9&descending=true")
+    sales_pdf = client.get("/one_alma/sales/pdf")
 
     assert sold.status_code == history.status_code == cancelled.status_code == pdf.status_code == 200
     assert history.headers["cache-control"] == "no-store"
@@ -288,9 +429,12 @@ def test_sale_history_cancel_endpoints_and_pdf(web, repository, product):
     assert entry["can_cancel"] and entry["values"][3] == body["customer"]
     assert cancelled.json()["products"][-1]["sold"] == 0
     text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(pdf.content)).pages)
-    assert "История изменений" in text and "Макс & компания" in text and "80,25" in text
-    assert "Отмена продажи" in text
-    assert "-80,25" in text
+    assert "История изменений" in text and "Макс & компания" not in text
+    assert "Отмена продажи" not in text
+    sales_text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(sales_pdf.content)).pages)
+    assert sales_pdf.status_code == 200
+    assert "Продаж пока нет." in sales_text and "Продано: 0 шт." in sales_text
+    assert "Макс & компания" not in sales_text and "80,25" not in sales_text and "Отменена" not in sales_text
     assert "Москва, UTC+3" not in text and "Отмены сохранены отдельными строками" not in text
 
 
@@ -363,7 +507,7 @@ def test_pdf_has_history_and_actual_prices_after_product_edit(repository, produc
     repository.update_product(product.id, replace(item, central_bank_price="500"))
     inventory = repository.snapshot().sorted_by(0, True)
 
-    content = InventoryPdfExporter().export(inventory)
+    content = SalesPdfExporter().export(inventory)
 
     text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(content)).pages)
     assert "Покупатель" in text and "160,00" in text and "80,00" in text

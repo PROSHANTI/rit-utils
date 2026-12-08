@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -14,7 +15,7 @@ COLUMNS = (
     "Наименование препарата",
     "Объём",
     "Годен до",
-    "Цена ЦБ, ₽",
+    "Цена TheOneAlma +10%",
     "Оптовая цена Emansi, ₽",
     "Средняя цена в магазинах, ₽",
 )
@@ -115,6 +116,7 @@ class ProductUnit:
     id: int
     number: int
     sold: bool
+    written_off: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,13 +132,32 @@ class Product:
 
     @property
     def available(self) -> int:
-        return len(self.units) - self.sold_count
+        return len(self.units) - self.sold_count - self.written_off_count
+
+    @property
+    def written_off_count(self) -> int:
+        return sum(unit.written_off for unit in self.units)
 
 
 def format_cents(value: int | None) -> str:
     if value is None:
         return "—"
     return f"{Decimal(value) / 100:,.2f}".replace(",", " ").replace(".", ",")
+
+
+GIVEN_NAMES = frozenset("""
+    ада александр александра алексей алена алина алиса алла альбина анастасия анна антон
+    антонина ася валентина валерия варвара вера вероника виктор виктория виолетта виталий
+    владимир галина галя дарья даша диана дмитрий ева евгения екатерина елена елизавета
+    жанна злата зоя инга инна ира ирина карина катя кира кристина ксения лариса лейла
+    лена лера лиза лилия люба любовь людмила маргарита марина мария маша милана надежда
+    наталия наталья наташа ника олеся ольга оксана оля полина римма роза света светлана
+    сергей софия софья стелла тамара татьяна ульяна юлия юля яна ярослава
+    """.split())
+
+
+def payment_customer_key(customer: str) -> str:
+    return " ".join(customer.casefold().replace("ё", "е").split())
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,10 +170,33 @@ class Sale:
     price_cents: int | None
     created_at: datetime
     cancelled_at: datetime | None
+    paid: bool = False
+    payment_group: str | None = None
+
+    def summary_group(self, known_groups: Mapping[str, str]) -> str:
+        key = payment_customer_key(self.customer)
+        if key == "клиника":
+            return "clinic"
+        if key == "1":
+            return "group-one"
+        if self.payment_group:
+            return self.payment_group
+        return known_groups.get(key, "first-name" if not key or key in GIVEN_NAMES else "surname")
 
     @property
     def amount_cents(self) -> int | None:
         return None if self.price_cents is None else self.price_cents * self.quantity
+
+
+@dataclass(frozen=True, slots=True)
+class Writeoff:
+    id: int
+    product_id: int
+    cells: tuple[str, ...]
+    quantity: int
+    comment: str
+    created_at: datetime
+    cancelled_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +213,9 @@ class HistoryEntry:
     sale_id: int | None = None
     cancelled: bool = False
     can_cancel: bool = False
+    kind: str = ""
+    comment: str = ""
+    writeoff_id: int | None = None
 
     @property
     def values(self) -> tuple[str, ...]:
@@ -207,14 +254,23 @@ class Inventory:
     products: tuple[Product, ...]
     sales: tuple[Sale, ...] = ()
     history: tuple[HistoryEntry, ...] = ()
+    writeoffs: tuple[Writeoff, ...] = ()
+
+    @property
+    def active_sales(self) -> tuple[Sale, ...]:
+        return tuple(sale for sale in self.sales if sale.cancelled_at is None)
+
+    @property
+    def numbered_sales(self) -> tuple[tuple[int, Sale], ...]:
+        return tuple(enumerate(self.active_sales, start=1))
 
     @property
     def sales_amount(self) -> str:
-        return format_cents(sum(sale.amount_cents or 0 for sale in self.sales if sale.cancelled_at is None))
+        return format_cents(sum(sale.amount_cents or 0 for sale in self.active_sales))
 
     @property
     def sales_unpriced(self) -> int:
-        return sum(sale.quantity for sale in self.sales if sale.cancelled_at is None and sale.price_cents is None)
+        return sum(sale.quantity for sale in self.active_sales if sale.price_cents is None)
 
     @property
     def showcase_quantity(self) -> int:
@@ -234,16 +290,22 @@ class Inventory:
 
     @property
     def available(self) -> int:
-        return self.total - self.sold
+        return self.total - self.sold - self.written_off
+
+    @property
+    def written_off(self) -> int:
+        return sum(product.written_off_count for product in self.products)
 
     @property
     def next_position(self) -> int:
         return max((int(product.cells[0]) for product in self.products), default=0) + 1
 
     def sorted_by(self, column: int, descending: bool = False) -> "Inventory":
-        if not 0 <= column <= 9:
+        if not 0 <= column <= 10:
             raise ValueError("Неизвестная колонка сортировки")
-        if column == 9:
+        if column == 10:
+            ordered = sorted(self.products, key=lambda product: product.written_off_count, reverse=descending)
+        elif column == 9:
             ordered = sorted(self.products, key=lambda product: product.showcase_quantity, reverse=descending)
         elif column == 8:
             ordered = sorted(self.products, key=lambda product: product.sold_count, reverse=descending)
@@ -260,25 +322,35 @@ class Inventory:
             )
         else:
             ordered = sorted(self.products, key=lambda product: self._natural_key(product.cells[column]), reverse=descending)
-        return Inventory(tuple(ordered), self.sales, self.history)
+        return Inventory(tuple(ordered), self.sales, self.history, self.writeoffs)
 
     @property
     def valuations(self) -> tuple[Valuation, ...]:
         results = []
-        for column, label in ((5, "Цена по ЦБ РФ"), (6, "Оптовая цена Emansi"), (7, "Средняя цена в магазинах")):
-            total, sold = Decimal(0), Decimal(0)
-            unpriced_total, unpriced_sold = 0, 0
+        for column, label in ((5, "Цена TheOneAlma +10%"), (6, "Оптовая цена Emansi"), (7, "Средняя цена в магазинах")):
+            total, sold, written_off = Decimal(0), Decimal(0), Decimal(0)
+            unpriced_total, unpriced_sold, unpriced_written_off = 0, 0, 0
             for product in self.products:
                 raw_price = product.cells[column]
                 if raw_price in ("", "—"):
                     unpriced_total += len(product.units)
                     unpriced_sold += product.sold_count
+                    unpriced_written_off += product.written_off_count
                 else:
                     price = Decimal(raw_price.replace(" ", "").replace(",", "."))
                     total += price * len(product.units)
                     sold += price * product.sold_count
+                    written_off += price * product.written_off_count
             results.append(
-                Valuation(label, total, sold, total - sold, unpriced_total, unpriced_sold, unpriced_total - unpriced_sold)
+                Valuation(
+                    label,
+                    total,
+                    sold,
+                    total - sold - written_off,
+                    unpriced_total,
+                    unpriced_sold,
+                    unpriced_total - unpriced_sold - unpriced_written_off,
+                )
             )
         return tuple(results)
 

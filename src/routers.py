@@ -1,6 +1,6 @@
 import base64
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -42,9 +42,9 @@ class ApplicationRouter:
         logger.debug("Обработка запроса выхода из системы")
         return self.auth.logout(request)
 
-    def refresh_token(self, request: Request) -> Response:
+    async def refresh_token(self, request: Request) -> Response:
         logger.debug("Обработка запроса обновления токена")
-        return self.auth.refresh(request)
+        return await self.auth.refresh(request)
 
     def root(self, request: Request) -> Response:
         logger.debug("Обработка запроса главной страницы")
@@ -160,6 +160,34 @@ class ApplicationRouter:
     def one_alma_cancel_sale(self, request: Request, sale_id: int, csrf_token: str = Form(...)) -> Response:
         return self.one_alma.cancel_sale(request, sale_id, csrf_token)
 
+    def one_alma_record_writeoff(
+        self,
+        request: Request,
+        product_id: int,
+        quantity: int = Form(..., ge=1, le=1000),
+        comment: str = Form("", max_length=255),
+        request_id: str = Form(..., max_length=64),
+        csrf_token: str = Form(...),
+    ) -> Response:
+        return self.one_alma.record_writeoff(request, product_id, quantity, comment, request_id, csrf_token)
+
+    def one_alma_cancel_writeoff(self, request: Request, writeoff_id: int, csrf_token: str = Form(...)) -> Response:
+        return self.one_alma.cancel_writeoff(request, writeoff_id, csrf_token)
+
+    def one_alma_sales_history(self) -> Response:
+        return self.one_alma.sales_history()
+
+    def one_alma_sales_summary(self) -> Response:
+        return self.one_alma.sales_summary()
+
+    def one_alma_set_sale_payment(
+        self, request: Request, sale_id: int, paid: bool = Form(...), csrf_token: str = Form(...)
+    ) -> Response:
+        return self.one_alma.set_sale_payment(request, sale_id, paid, csrf_token)
+
+    def one_alma_sales_pdf(self, sale_id: int | None = Query(None, ge=1)) -> Response:
+        return self.one_alma.download_sales_pdf(sale_id)
+
     def one_alma_history(self, product_id: int) -> Response:
         return self.one_alma.history(product_id)
 
@@ -189,7 +217,7 @@ class ApplicationRouter:
         )
         return self.one_alma.add_product(request, product, csrf_token)
 
-    def one_alma_pdf(self, sort: int = Query(0, ge=0, le=9), descending: bool = Query(False)) -> Response:
+    def one_alma_pdf(self, sort: int = Query(0, ge=0, le=10), descending: bool = Query(False)) -> Response:
         return self.one_alma.download_pdf(sort, descending)
 
     def one_alma_update_product(
@@ -239,7 +267,7 @@ class ApplicationRouter:
 
     def _register_routes(self) -> None:
         self.router.include_router(self.inventory.router, dependencies=self.dependencies)
-        routes: list[tuple[str, Callable[..., Response], list[str], bool, str, list[str]]] = [
+        routes: list[tuple[str, Callable[..., Response | Awaitable[Response]], list[str], bool, str, list[str]]] = [
             ("/login", self.login, ["POST"], False, "Авторизация", ["Авторизация"]),
             ("/logout", self.logout, ["POST"], True, "Выйти из системы", ["Выход из системы"]),
             ("/refresh", self.refresh_token, ["POST"], False, "Обновить токен доступа", ["Авторизация"]),
@@ -293,6 +321,33 @@ class ApplicationRouter:
             ),
             ("/one_alma/products/{product_id}/history", self.one_alma_history, ["GET"], True, "История товара", ["OneAlma"]),
             ("/one_alma/sales/{sale_id}/cancel", self.one_alma_cancel_sale, ["POST"], True, "Отменить продажу", ["OneAlma"]),
+            ("/one_alma/sales", self.one_alma_sales_history, ["GET"], True, "История продаж", ["OneAlma"]),
+            ("/one_alma/sales/summary", self.one_alma_sales_summary, ["GET"], True, "Сводка продаж", ["OneAlma"]),
+            (
+                "/one_alma/sales/{sale_id}/payment",
+                self.one_alma_set_sale_payment,
+                ["POST"],
+                True,
+                "Обновить статус оплаты продажи",
+                ["OneAlma"],
+            ),
+            ("/one_alma/sales/pdf", self.one_alma_sales_pdf, ["GET"], True, "Скачать продажи в PDF", ["OneAlma"]),
+            (
+                "/one_alma/products/{product_id}/writeoffs",
+                self.one_alma_record_writeoff,
+                ["POST"],
+                True,
+                "Списать товар",
+                ["OneAlma"],
+            ),
+            (
+                "/one_alma/writeoffs/{writeoff_id}/cancel",
+                self.one_alma_cancel_writeoff,
+                ["POST"],
+                True,
+                "Отменить списание",
+                ["OneAlma"],
+            ),
             ("/one_alma/units/{unit_id}", self.one_alma_sale, ["POST"], True, "Отметить продажу товара", ["OneAlma"]),
             ("/one_alma/products/{product_id}/sold", self.one_alma_sold_count, ["POST"], True, "Количество продаж", ["OneAlma"]),
             (
