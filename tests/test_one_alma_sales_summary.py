@@ -2,6 +2,7 @@ import re
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -147,31 +148,130 @@ def test_cancelled_sale_loses_its_summary_entry_and_does_not_pass_paid_status_to
     assert repository.snapshot().sales[0].cancelled_at is not None
 
 
-def test_summary_groups_by_buyer_and_keeps_seeded_classification_for_future_sales(summary_web):
+@pytest.mark.parametrize(
+    "buyer,expected_group",
+    [
+        ("Глеб", "first-name"),
+        ("Роман", "first-name"),
+        ("Матвей", "first-name"),
+        ("Валентин", "first-name"),
+        ("Константин", "first-name"),
+        ("Марина", "first-name"),
+        ("СЕМЁН", "first-name"),
+        ("Ольге", "first-name"),
+        ("Глеб Сергеевич", "first-name"),
+        ("Иванова", "surname"),
+        ("Александров", "surname"),
+        ("Андреев", "surname"),
+        ("Семёнов", "surname"),
+        ("Ким", "surname"),
+        ("Цой", "surname"),
+        ("Шевченко", "surname"),
+        ("Дюма", "surname"),
+        ("Смирнова-Кузнецова", "surname"),
+        ("Иванов Иван Петрович", "surname"),
+        ("  ГЛЕБ   СЕМЁНОВ  ", "surname"),
+        ("Иванова, Мария", "surname"),
+        ("123", "surname"),
+        ("Покупатель", "surname"),
+    ],
+)
+def test_summary_classifies_customers_automatically(summary_web, buyer: str, expected_group: str) -> None:
+    client, csrf, repository, product = summary_web
+    create_sale(client, csrf, product.id, buyer=buyer)
+    before = repository.snapshot()
+
+    response = client.get(SUMMARY_PATH)
+
+    assert response.status_code == 200
+    record = response.json()["sales"][0]
+    assert record["buyer"] == buyer.strip()
+    assert record["group"] == expected_group
+    assert before.sales[-1].payment_group == expected_group
+    assert repository.snapshot() == before
+
+
+def test_summary_preserves_saved_categories_and_does_not_modify_existing_database(summary_web):
     client, csrf, repository, product = summary_web
     for buyer in ("  КЛИНИКА  ", "1", "Анна", "Иванова", "Мария"):
         create_sale(client, csrf, product.id, buyer=buyer)
     target_sale = repository.snapshot().sales[-1]
     with sqlite3.connect(repository.database) as connection:
-        connection.execute("UPDATE one_alma_sales SET payment_group = ? WHERE id = ?", ("surname", target_sale.id))
+        connection.executemany(
+            "UPDATE one_alma_sales SET payment_group = ? WHERE customer = ?",
+            [("surname", "Анна"), ("first-name", "Иванова"), ("surname", "Мария")],
+        )
 
+    assert save_payment(client, csrf, target_sale.id, True).status_code == 200
     create_sale(client, csrf, product.id, buyer="Мария")
+    with sqlite3.connect(repository.database) as connection:
+        before = list(connection.iterdump())
+
     records = client.get(SUMMARY_PATH).json()["sales"]
 
     assert [(sale["number"], sale["buyer"], sale["group"]) for sale in records] == [
         (6, "Мария", "surname"),
         (5, "Мария", "surname"),
-        (4, "Иванова", "surname"),
-        (3, "Анна", "first-name"),
+        (4, "Иванова", "first-name"),
+        (3, "Анна", "surname"),
         (2, "1", "group-one"),
         (1, "КЛИНИКА", "clinic"),
     ]
+    assert records[0]["paid"] is False and records[1]["paid"] is True
+    assert repository.snapshot().sales[-1].payment_group == "surname"
+
+    with sqlite3.connect(repository.database) as connection:
+        assert list(connection.iterdump()) == before
+
+
+@pytest.mark.parametrize("repeat_buyer", ["СЕМЁН", "  семен  "])
+def test_saved_customer_group_survives_classifier_changes_and_is_reused_for_new_sales(summary_web, repeat_buyer: str) -> None:
+    client, csrf, repository, product = summary_web
+    create_sale(client, csrf, product.id, buyer="Семён")
+    before = repository.snapshot()
+
+    with patch("src.utils.one_alma.models._customer_name_group", return_value="surname") as classifier:
+        records = client.get(SUMMARY_PATH).json()["sales"]
+        create_sale(client, csrf, product.id, buyer=repeat_buyer)
+        classifier.assert_not_called()
+        create_sale(client, csrf, product.id, buyer="Новый покупатель")
+        classifier.assert_called_once_with("новый покупатель")
+
+    after = InventoryRepository(repository.database).snapshot()
+    assert records[0]["group"] == "first-name"
+    assert after.sales[0] == before.sales[0]
+    assert [sale.payment_group for sale in after.sales] == ["first-name", "first-name", "surname"]
+
+
+def test_legacy_sale_without_group_uses_saved_customer_group_without_rewriting_receipts(summary_web) -> None:
+    client, csrf, repository, product = summary_web
+    create_sale(client, csrf, product.id, buyer="Мария")
+    create_sale(client, csrf, product.id, buyer="  МАРИЯ  ")
+
+    with sqlite3.connect(repository.database) as connection:
+        connection.execute("UPDATE one_alma_sales SET payment_group = NULL WHERE id = 1")
+        connection.execute("UPDATE one_alma_sales SET payment_group = 'surname', paid = 1 WHERE id = 2")
+        before = list(connection.iterdump())
+
+    with patch("src.utils.one_alma.models._customer_name_group") as classifier:
+        response = client.get(SUMMARY_PATH)
+
+    assert response.status_code == 200
+    assert [sale["group"] for sale in response.json()["sales"]] == ["surname", "surname"]
+    classifier.assert_not_called()
+
+    with sqlite3.connect(repository.database) as connection:
+        assert list(connection.iterdump()) == before
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
 def test_payment_schema_migrates_existing_receipt_with_unpaid_default(summary_web):
     client, _, repository, product = summary_web
     repository.record_sale(product.id, 2, "Иванова", "0", str(uuid4()))
     repository.record_sale(product.id, 1, "Анна", "", str(uuid4()))
+    with sqlite3.connect(repository.database) as connection:
+        connection.execute("UPDATE one_alma_sales SET payment_group = NULL")
+
     before = repository.snapshot()
     with sqlite3.connect(repository.database) as connection:
         for column in ("paid", "payment_group", "payment_updated_at"):

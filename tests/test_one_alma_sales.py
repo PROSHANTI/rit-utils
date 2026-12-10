@@ -278,6 +278,28 @@ def test_same_request_is_idempotent_and_cannot_be_reused_with_other_data(reposit
     assert len(repeated.sales) == 1
 
 
+@pytest.mark.parametrize("customer", ["", " ", "\t\n"])
+def test_sale_requires_customer_without_changing_database(repository, product, customer: str) -> None:
+    before = repository.snapshot()
+
+    with pytest.raises(ValueError, match="Укажите, кому продан товар"):
+        sell(repository, product, customer=customer)
+
+    assert repository.snapshot() == before
+
+
+@pytest.mark.parametrize("customer_data", [{}, {"customer": ""}, {"customer": "   "}])
+def test_sale_api_rejects_missing_or_blank_customer(web, repository, product, customer_data: dict[str, str]) -> None:
+    client, csrf = web
+    before = repository.snapshot()
+    data = {"quantity": "1", "unit_price": "80", "request_id": str(uuid4()), "csrf_token": csrf} | customer_data
+
+    response = client.post(f"/one_alma/products/{product.id}/sales", data=data)
+
+    assert response.status_code == 422
+    assert repository.snapshot() == before
+
+
 def test_same_request_after_cancellation_does_not_create_a_new_sale(repository, product):
     request_id = str(uuid4())
     sale = sell(repository, product, request_id=request_id).sales[-1]
@@ -375,7 +397,6 @@ def test_migration_preserves_existing_rows_sales_and_showcase(tmp_path):
     with sqlite3.connect(path) as connection:
         connection.executescript("""
             CREATE TABLE inventory_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-            INSERT INTO inventory_metadata VALUES('seed_version','1');
             CREATE TABLE products(id INTEGER PRIMARY KEY,position TEXT,article TEXT,name TEXT,volume TEXT,expiry TEXT,
                 central_bank_price TEXT,wholesale_price TEXT,market_price TEXT,showcase_quantity INTEGER DEFAULT 0);
             INSERT INTO products VALUES(77,'90','0007','Крем','30 мл','05.2028','100,25','—','—',2);
@@ -484,7 +505,7 @@ def test_new_mutations_require_csrf_and_preserve_data(web, repository, product, 
     client, _ = web
     before = repository.snapshot()
     path = f"/one_alma/products/{product.id}/sales" if route == "sale" else "/one_alma/sales/1/cancel"
-    body = dict(quantity="1", unit_price="80", customer="", request_id=str(uuid4()), csrf_token="wrong")
+    body = dict(quantity="1", unit_price="80", customer="Покупатель", request_id=str(uuid4()), csrf_token="wrong")
 
     response = client.post(path, data=body)
 

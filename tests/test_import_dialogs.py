@@ -10,13 +10,12 @@ from src.utils.inventory.excel_import import IMPORT_LABELS, InventoryExcelImport
 from src.utils.inventory.models import InventoryItem
 from src.utils.inventory.repository import InventoryRepository
 from src.utils.one_alma.excel_import import IMPORT_HEADERS
-from src.utils.one_alma.repository import InventoryRepository as OneAlmaRepository
 
 
 @pytest.fixture
-def stores(tmp_path, monkeypatch):
+def stores(tmp_path, monkeypatch, one_alma_repository):
     inventory = InventoryRepository(tmp_path / "inventory.sqlite3")
-    one_alma = OneAlmaRepository(tmp_path / "one_alma.sqlite3")
+    one_alma = one_alma_repository
     monkeypatch.setattr(application.routes.inventory, "repository", inventory)
     monkeypatch.setattr(application.routes.one_alma, "repository", one_alma)
     return inventory, one_alma
@@ -93,7 +92,9 @@ def test_inventory_add_button_is_in_main_actions_and_examples_are_placeholders(a
     assert 'name="expiry" placeholder="09.2028"' in html
 
 
-def test_one_alma_keeps_single_row_controls_without_selection_column(authenticated_client, stores):
+def test_one_alma_keeps_single_row_controls_without_selection_column(
+    authenticated_client, stores, populated_one_alma_repository
+):
     html = authenticated_client.get("/one_alma").text
 
     header_match = re.search(r"<thead><tr>.*?</tr></thead>", html[html.index('<table class="inventory-table"') :], re.S)
@@ -101,8 +102,8 @@ def test_one_alma_keeps_single_row_controls_without_selection_column(authenticat
     header = header_match.group(0)
 
     assert len(re.findall(r"<th\b", header)) == 12
-    assert html.count('class="icon-button delete-product"') == 25
-    assert html.count('class="icon-button record-sale"') == 25
+    assert html.count('class="icon-button delete-product"') == 3
+    assert html.count('class="icon-button record-sale"') == 3
     assert all(token not in html for token in ("Удалить выбранные", "selection-count", "select-all", "select-product"))
 
 
@@ -212,7 +213,9 @@ def test_inventory_ambiguous_existing_article_is_a_row_error(authenticated_clien
     assert commit.status_code == 422 and store.items() == before
 
 
-def test_inventory_replaces_quantity_while_one_alma_adds_delivery(authenticated_client, stores, tokens):
+def test_inventory_replaces_quantity_while_one_alma_adds_delivery(
+    authenticated_client, stores, tokens, populated_one_alma_repository
+):
     store, one_alma = stores
     store.add(InventoryItem(article="0001", name="Крем", quantity=7))
     before = one_alma.snapshot()

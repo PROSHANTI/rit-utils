@@ -7,13 +7,12 @@ import pytest
 from src.main import application
 from src.utils.inventory.models import InventoryItem
 from src.utils.inventory.repository import InventoryRepository as WarehouseRepository
-from src.utils.one_alma.repository import InventoryRepository as OneAlmaRepository
 
 
 @pytest.fixture
-def session_stores(tmp_path, monkeypatch):
+def session_stores(tmp_path, monkeypatch, one_alma_repository):
     warehouse = WarehouseRepository(tmp_path / "warehouse.sqlite3")
-    one_alma = OneAlmaRepository(tmp_path / "one_alma.sqlite3")
+    one_alma = one_alma_repository
     monkeypatch.setattr(application.routes.inventory, "repository", warehouse)
     monkeypatch.setattr(application.routes.one_alma, "repository", one_alma)
     return warehouse, one_alma
@@ -91,7 +90,9 @@ def test_warehouse_edit_after_access_expiry_is_saved_once(authenticated_client, 
     assert len(warehouse.items()) == 1
 
 
-def test_one_alma_quantity_change_after_access_expiry_runs_once(authenticated_client, session_stores):
+def test_one_alma_quantity_change_after_access_expiry_runs_once(
+    authenticated_client, session_stores, populated_one_alma_repository
+):
     _, one_alma = session_stores
     page = authenticated_client.get("/one_alma")
     csrf = csrf_from_page(page.text)

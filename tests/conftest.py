@@ -1,12 +1,18 @@
+from __future__ import annotations
+
 import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
+
+if TYPE_CHECKING:
+    from src.utils.one_alma.repository import InventoryRepository
 
 project_root = Path(__file__).parent.parent
 if str(project_root) not in sys.path:
@@ -36,6 +42,39 @@ if "src.utils.send_email.email_templates" not in sys.modules:
     email_templates_module = ModuleType("src.utils.send_email.email_templates")
     setattr(email_templates_module, "get_email_template", get_email_template)
     sys.modules["src.utils.send_email.email_templates"] = email_templates_module
+
+
+@pytest.fixture
+def one_alma_repository(tmp_path: Path) -> InventoryRepository:
+    from src.utils.one_alma.repository import InventoryRepository
+
+    return InventoryRepository(tmp_path / "one_alma.sqlite3")
+
+
+@pytest.fixture
+def populated_one_alma_repository(one_alma_repository: InventoryRepository) -> InventoryRepository:
+    from src.utils.one_alma.models import NewProduct
+
+    for position, article, name, volume, expiry, central_price, wholesale_price, market_price in (
+        (1, "TEST-001", "Крем", "50 мл", "09.2028", "100,25", "200,10", "300"),
+        (2, "TEST-002", "Лосьон", "100 мл", "04.2027", "305,50", "", "100"),
+        (3, "TEST-003", "Тоник", "30 мл", "10.2028", "50,50", "", "200"),
+    ):
+        one_alma_repository.add_product(
+            NewProduct(
+                position=position,
+                article=article,
+                name=name,
+                volume=volume,
+                expiry=expiry,
+                central_bank_price=central_price,
+                wholesale_price=wholesale_price,
+                market_price=market_price,
+                quantity=2,
+            )
+        )
+
+    return one_alma_repository
 
 
 @pytest.fixture(scope="session")

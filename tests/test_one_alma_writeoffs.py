@@ -145,7 +145,7 @@ def test_written_units_cannot_be_sold_with_any_sale_method(repository, product):
     with pytest.raises(ValueError):
         repository.set_sold_count(product.id, 2)
     with pytest.raises(ValueError, match="не больше 1"):
-        repository.record_sale(product.id, 2, "", "", str(uuid4()))
+        repository.record_sale(product.id, 2, "Покупатель", "", str(uuid4()))
     sold = repository.set_sold_count(product.id, 1)
 
     assert sold.products[-1].available == 0

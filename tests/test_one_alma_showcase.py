@@ -39,9 +39,9 @@ def test_showcase_is_part_of_stock_and_preserves_prices_sales_and_ids(repository
 
     changed = repository.set_showcase_quantity(product.id, 3)
 
-    assert changed.total == before.total == 57
+    assert changed.total == before.total == 7
     assert changed.sold == before.sold == 0
-    assert changed.available == before.available == 57
+    assert changed.available == before.available == 7
     assert changed.valuations == before.valuations
     assert changed.products[-1].units == product.units
     assert changed.products[-1].cells == product.cells
@@ -87,7 +87,7 @@ def test_sold_count_preserves_existing_sale_ids_and_is_idempotent(repository, pr
     repeated = repository.set_sold_count(product.id, 3)
 
     saved = changed.products[-1]
-    assert (changed.total, saved.sold_count, saved.available, saved.showcase_quantity) == (57, 3, 4, 4)
+    assert (changed.total, saved.sold_count, saved.available, saved.showcase_quantity) == (7, 3, 4, 4)
     assert saved.units[-1].sold
     assert [unit.id for unit in saved.units] == [unit.id for unit in product.units]
     assert repeated == changed == InventoryRepository(repository.database).snapshot()
@@ -99,7 +99,7 @@ def test_sold_count_can_be_reduced_without_changing_total_stock(repository, prod
 
     changed = repository.set_sold_count(product.id, 2)
 
-    assert (changed.total, changed.products[-1].sold_count, changed.products[-1].available) == (57, 2, 5)
+    assert (changed.total, changed.products[-1].sold_count, changed.products[-1].available) == (7, 2, 5)
     assert changed.products[-1].units[:2] == tuple(replace(unit, sold=True) for unit in product.units[:2])
     assert changed.products[-1].units[2:] == product.units[2:]
 
@@ -111,9 +111,9 @@ def test_last_sale_clears_showcase_and_keeps_product_and_sales_history(repositor
 
     saved = changed.products[-1]
     assert (saved.id, saved.sold_count, saved.available, saved.showcase_quantity) == (product.id, 7, 0, 0)
-    assert len(changed.products) == 26
+    assert len(changed.products) == 1
     assert all(unit.sold for unit in saved.units)
-    assert changed.total == 57
+    assert changed.total == 7
 
 
 def test_legacy_unit_sale_also_limits_showcase_to_available_stock(repository, product):
@@ -205,7 +205,7 @@ def test_old_database_migrates_without_losing_units_sales_or_sequences(repositor
     with sqlite3.connect(repository.database) as connection:
         connection.executescript("""
             CREATE TABLE inventory_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO inventory_metadata VALUES ('seed_version','1'),('next_product_id','42'),('next_unit_id','300');
+            INSERT INTO inventory_metadata VALUES ('next_product_id','42'),('next_unit_id','300');
             CREATE TABLE products (id INTEGER PRIMARY KEY, position TEXT NOT NULL, article TEXT NOT NULL,
                 name TEXT NOT NULL, volume TEXT NOT NULL, expiry TEXT NOT NULL, central_bank_price TEXT NOT NULL,
                 wholesale_price TEXT NOT NULL, market_price TEXT NOT NULL);
@@ -224,7 +224,6 @@ def test_old_database_migrates_without_losing_units_sales_or_sequences(repositor
     assert [unit.id for unit in saved.units] == [298, 299]
     with sqlite3.connect(repository.database) as connection:
         assert dict(connection.execute("SELECT key,value FROM inventory_metadata")) == {
-            "seed_version": "1",
             "next_product_id": "42",
             "next_unit_id": "300",
         }

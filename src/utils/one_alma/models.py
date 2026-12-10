@@ -5,9 +5,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pymorphy3 import MorphAnalyzer  # type: ignore[import-untyped]
 
 COLUMNS = (
     "№",
@@ -145,19 +147,26 @@ def format_cents(value: int | None) -> str:
     return f"{Decimal(value) / 100:,.2f}".replace(",", " ").replace(".", ",")
 
 
-GIVEN_NAMES = frozenset("""
-    ада александр александра алексей алена алина алиса алла альбина анастасия анна антон
-    антонина ася валентина валерия варвара вера вероника виктор виктория виолетта виталий
-    владимир галина галя дарья даша диана дмитрий ева евгения екатерина елена елизавета
-    жанна злата зоя инга инна ира ирина карина катя кира кристина ксения лариса лейла
-    лена лера лиза лилия люба любовь людмила маргарита марина мария маша милана надежда
-    наталия наталья наташа ника олеся ольга оксана оля полина римма роза света светлана
-    сергей софия софья стелла тамара татьяна ульяна юлия юля яна ярослава
-    """.split())
+_customer_morphology = MorphAnalyzer(lang="ru")
 
 
 def payment_customer_key(customer: str) -> str:
     return " ".join(customer.casefold().replace("ё", "е").split())
+
+
+def payment_customer_group(customer: str, known_groups: Mapping[str, str]) -> str:
+    key = payment_customer_key(customer)
+
+    if saved_group := known_groups.get(key):
+        return saved_group
+
+    if key == "клиника":
+        return "clinic"
+
+    if key == "1":
+        return "group-one"
+
+    return _customer_name_group(key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,14 +183,7 @@ class Sale:
     payment_group: str | None = None
 
     def summary_group(self, known_groups: Mapping[str, str]) -> str:
-        key = payment_customer_key(self.customer)
-        if key == "клиника":
-            return "clinic"
-        if key == "1":
-            return "group-one"
-        if self.payment_group:
-            return self.payment_group
-        return known_groups.get(key, "first-name" if not key or key in GIVEN_NAMES else "surname")
+        return self.payment_group or payment_customer_group(self.customer, known_groups)
 
     @property
     def amount_cents(self) -> int | None:
@@ -357,3 +359,27 @@ class Inventory:
     @staticmethod
     def _natural_key(value: str) -> tuple[str, ...]:
         return tuple(part.zfill(64) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", value))
+
+
+@lru_cache(maxsize=2048)
+def _customer_name_group(customer: str) -> str:
+    group = "surname"
+
+    for word in re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)*", customer):
+        variants = _customer_morphology.parse(word)
+        singular = [variant for variant in variants if variant.tag.number == "sing"]
+        variants = singular or variants
+        name_score = max((variant.score for variant in variants if "Name" in variant.tag), default=0.0)
+        surname_score = max((variant.score for variant in variants if "Surn" in variant.tag), default=0.0)
+        patronymic_score = max((variant.score for variant in variants if "Patr" in variant.tag), default=0.0)
+
+        if patronymic_score > max(name_score, surname_score):
+            continue
+
+        if surname_score > name_score:
+            return "surname"
+
+        if name_score > surname_score:
+            group = "first-name"
+
+    return group

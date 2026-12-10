@@ -150,7 +150,7 @@ class ApplicationRouter:
         request: Request,
         product_id: int,
         quantity: int = Form(..., ge=1, le=1000),
-        customer: str = Form("", max_length=200),
+        customer: str = Form(..., min_length=1, max_length=200),
         unit_price: str = Form("", max_length=32),
         request_id: str = Form(..., max_length=64),
         csrf_token: str = Form(...),

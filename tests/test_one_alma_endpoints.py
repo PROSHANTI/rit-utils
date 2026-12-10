@@ -2,6 +2,7 @@ import re
 from io import BytesIO
 
 import pytest
+from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 from pypdf import PdfReader
 
@@ -11,14 +12,13 @@ from src.utils.one_alma.repository import InventoryRepository
 
 
 @pytest.fixture
-def inventory_repository(tmp_path, monkeypatch):
-    repository = InventoryRepository(tmp_path / "inventory.sqlite3")
-    monkeypatch.setattr(application.routes.one_alma, "repository", repository)
-    return repository
+def inventory_repository(one_alma_repository, monkeypatch):
+    monkeypatch.setattr(application.routes.one_alma, "repository", one_alma_repository)
+    return one_alma_repository
 
 
 @pytest.fixture
-def csrf(authenticated_client, inventory_repository):
+def csrf(authenticated_client, inventory_repository, populated_one_alma_repository):
     response = authenticated_client.get("/one_alma")
     assert response.status_code == 200
     match = re.search(r'data-csrf-token="([^"]+)"', response.text)
@@ -56,7 +56,19 @@ def excel_file(*rows, headers=None):
     return ("products.xlsx", output.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-def test_page_home_card_and_button_placement(authenticated_client, inventory_repository):
+def test_page_creates_empty_database(authenticated_client: TestClient, inventory_repository: InventoryRepository) -> None:
+    assert not inventory_repository.database.exists()
+
+    response = authenticated_client.get("/one_alma")
+
+    assert response.status_code == 200
+    assert inventory_repository.database.is_file()
+    inventory = inventory_repository.snapshot()
+    assert inventory.products == inventory.sales == inventory.writeoffs == inventory.history == ()
+    assert inventory.total == inventory.sold == inventory.available == 0
+
+
+def test_page_home_card_and_button_placement(authenticated_client, inventory_repository, populated_one_alma_repository):
     home = authenticated_client.get("/home").text
     response = authenticated_client.get("/one_alma")
 
@@ -65,8 +77,8 @@ def test_page_home_card_and_button_placement(authenticated_client, inventory_rep
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert html.count('data-count-kind="sold"') == 0
-    assert html.count('data-count-kind="showcase"') == 25
-    assert html.count('class="icon-button record-sale"') == html.count('class="icon-button product-history"') == 25
+    assert html.count('data-count-kind="showcase"') == 3
+    assert html.count('class="icon-button record-sale"') == html.count('class="icon-button product-history"') == 3
     assert "Штука 1" not in html and "data-unit-id=" not in html
     assert '<span class="count-text">0 из 2</span>' in html
     assert 'class="row-available"' not in html
@@ -107,9 +119,9 @@ def test_sale_endpoint_counts_individual_units(authenticated_client, inventory_r
     page = authenticated_client.get("/one_alma").text
 
     assert all(response.status_code == 200 for response in responses)
-    assert responses[-1].json()["available"] == 48 + available
+    assert responses[-1].json()["available"] == 4 + available
     assert responses[-1].json()["products"][0]["available"] == available
-    assert responses[0].json()["valuations"][0]["amounts"][1] == "1 343,43"
+    assert responses[0].json()["valuations"][0]["amounts"][1] == "100,25"
     assert f'<span class="count-text">{len(indices)} из 2</span>' in page
 
 
@@ -120,7 +132,7 @@ def test_create_endpoint_adds_product_and_renders_fields(authenticated_client, i
     read_page = authenticated_client.get("/one_alma")
 
     assert response.status_code == 201
-    assert inventory_repository.snapshot().total == 53
+    assert inventory_repository.snapshot().total == 9
     assert read_page.status_code == 200
     assert "Новый крем" in read_page.text
     assert "0007" in read_page.text
@@ -135,7 +147,7 @@ def test_edit_endpoint_updates_existing_product(authenticated_client, inventory_
 
     assert response.status_code == 200
     assert inventory_repository.snapshot().products[-1].cells[2] == "Изменённый крем"
-    assert inventory_repository.snapshot().total == 54
+    assert inventory_repository.snapshot().total == 10
 
 
 def test_bulk_delete_endpoint_removes_selected_products(authenticated_client, inventory_repository, csrf):
@@ -147,8 +159,8 @@ def test_bulk_delete_endpoint_removes_selected_products(authenticated_client, in
     )
 
     assert response.status_code == 200
-    assert len(inventory_repository.snapshot().products) == 24
-    assert inventory_repository.snapshot().total == 48
+    assert len(inventory_repository.snapshot().products) == 2
+    assert inventory_repository.snapshot().total == 4
 
 
 def test_delete_one_product_removes_its_sales_and_survives_reopen(authenticated_client, inventory_repository, csrf):
@@ -159,7 +171,7 @@ def test_delete_one_product_removes_its_sales_and_survives_reopen(authenticated_
 
     reopened = InventoryRepository(inventory_repository.database).snapshot()
     assert response.status_code == 200
-    assert (len(reopened.products), reopened.total, reopened.sold, reopened.available) == (24, 48, 0, 48)
+    assert (len(reopened.products), reopened.total, reopened.sold, reopened.available) == (2, 4, 0, 4)
     assert all(product.id != first.id for product in reopened.products)
 
 
@@ -213,7 +225,7 @@ def test_pdf_returns_snapshot_and_matches_selected_sort(authenticated_client, in
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/pdf"
     assert "attachment" in response.headers["content-disposition"]
-    assert "Продано: 1." in text and "1 343,43" in text
+    assert "Продано: 1." in text and "100,25" in text
 
 
 def test_pdf_rejects_invalid_sort_column(authenticated_client, inventory_repository, csrf):
@@ -245,11 +257,11 @@ def test_sold_count_endpoint_preserves_history_and_returns_updated_snapshot(auth
 
     assert response.status_code == 200
     data = response.json()
-    assert (data["total"], data["sold"], data["available"], data["showcase_quantity"]) == (50, 2, 48, 0)
-    assert len(data["products"]) == 25
+    assert (data["total"], data["sold"], data["available"], data["showcase_quantity"]) == (6, 2, 4, 0)
+    assert len(data["products"]) == 3
     assert all(unit["sold"] for unit in data["products"][0]["units"])
     assert '<span class="count-text">2 из 2</span>' in page.text
-    assert data["valuations"][0]["amounts"][1] == "2 686,86"
+    assert data["valuations"][0]["amounts"][1] == "200,50"
 
 
 @pytest.mark.parametrize("kind", ["showcase", "sold"])
@@ -315,7 +327,7 @@ def test_excel_extra_fields_are_ignored_and_showcase_sales_prices_survive(authen
     assert inventory.products[0].cells == first.cells
     assert inventory.products[0].showcase_quantity == inventory.products[0].sold_count == 1
     assert inventory.products[0].units[:2] == first.units
-    assert (len(inventory.products), inventory.total) == (25, 53)
+    assert (len(inventory.products), inventory.total) == (3, 9)
 
 
 def test_pdf_accepts_showcase_sort_and_contains_display_quantity(authenticated_client, inventory_repository, csrf):
@@ -339,7 +351,7 @@ def test_excel_upload_repeated_file_preserves_counts_ids_and_sales(authenticated
 
     assert response.status_code == 201
     assert response.json()["detail"] == "Добавлено позиций: 1. Пополнено позиций: 0."
-    assert before.total == 54 and added.cells[:2] == ("26", "0001")
+    assert before.total == 10 and added.cells[:2] == ("4", "0001")
     assert repeated.status_code == 200
     assert "уже загружена" in repeated.json()["detail"]
     assert InventoryRepository(inventory_repository.database).snapshot() == before
@@ -357,9 +369,9 @@ def test_excel_upload_without_numbers_adds_different_expiry_batch(authenticated_
     inventory = inventory_repository.snapshot()
     assert response.status_code == 201
     assert response.json()["detail"] == "Добавлено позиций: 1. Пополнено позиций: 1."
-    assert (len(inventory.products), inventory.total) == (26, 56)
+    assert (len(inventory.products), inventory.total) == (4, 12)
     assert inventory.products[0].cells == first.cells
-    assert inventory.products[-1].cells[0] == "26"
+    assert inventory.products[-1].cells[0] == "4"
     assert inventory.products[-1].cells[4] == "10.2029"
 
 
@@ -436,7 +448,7 @@ def test_manual_add_ignores_submitted_position_and_assigns_next(authenticated_cl
     response = authenticated_client.post("/one_alma/products", data=data)
 
     assert response.status_code == 201
-    assert inventory_repository.snapshot().products[-1].cells[0] == "26"
+    assert inventory_repository.snapshot().products[-1].cells[0] == "4"
 
 
 @pytest.mark.parametrize(

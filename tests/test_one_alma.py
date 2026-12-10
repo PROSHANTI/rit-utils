@@ -13,8 +13,8 @@ from src.utils.one_alma.repository import InventoryRepository
 
 
 @pytest.fixture
-def repository(tmp_path):
-    return InventoryRepository(tmp_path / "data" / "one_alma.sqlite3")
+def repository(populated_one_alma_repository: InventoryRepository) -> InventoryRepository:
+    return populated_one_alma_repository
 
 
 @pytest.fixture
@@ -32,30 +32,56 @@ def new_product():
     )
 
 
-def test_first_request_creates_database_and_imports_exact_seed(repository):
-    existed_before = repository.database.exists()
+def test_first_request_creates_empty_database(one_alma_repository: InventoryRepository) -> None:
+    existed_before = one_alma_repository.database.exists()
 
-    inventory = repository.snapshot()
+    inventory = one_alma_repository.snapshot()
 
     assert not existed_before
-    assert repository.database.is_file()
-    assert (len(inventory.products), inventory.total, inventory.sold, inventory.available) == (25, 50, 0, 50)
-    assert inventory.products[12].cells[1] == "0262"
-    assert inventory.products[0].cells[5:] == ("1343,43", "5429,52", "8920,00")
-    assert inventory.valuations[0].total == Decimal("63946.54")
-    assert inventory.valuations[1].total == Decimal("134952.20")
-    assert inventory.valuations[1].unpriced == (4, 0, 4)
-    assert inventory.valuations[2].total == Decimal("230233.92")
+    assert one_alma_repository.database.is_file()
+    assert inventory.products == inventory.sales == inventory.writeoffs == inventory.history == ()
+    assert (inventory.total, inventory.sold, inventory.available, inventory.showcase_quantity) == (0, 0, 0, 0)
+    assert all(valuation.total == 0 for valuation in inventory.valuations)
 
 
-@pytest.mark.parametrize("indices, sold, available, amount", [([1], 1, 1, "1343.43"), ([1, 0], 2, 0, "2686.86")])
+@pytest.mark.parametrize("legacy_marker", [False, True])
+def test_existing_database_is_reused_without_adding_products(
+    one_alma_repository: InventoryRepository, new_product: NewProduct, legacy_marker: bool
+) -> None:
+    one_alma_repository.add_product(new_product)
+    product = one_alma_repository.snapshot().products[0]
+    one_alma_repository.record_sale(product.id, 1, "Покупатель", "100", "00000000-0000-4000-8000-000000000001")
+    one_alma_repository.set_sale_payment(one_alma_repository.snapshot().sales[0].id, True)
+    one_alma_repository.set_showcase_quantity(product.id, 1)
+    before = one_alma_repository.record_writeoff(product.id, 1, "Брак", "00000000-0000-4000-8000-000000000002")
+
+    with sqlite3.connect(one_alma_repository.database) as connection:
+
+        if legacy_marker:
+            connection.execute("INSERT INTO inventory_metadata VALUES ('seed_version', '1')")
+
+        stored_before = list(connection.iterdump())
+
+    reopened = InventoryRepository(one_alma_repository.database).snapshot()
+
+    assert len(reopened.products) == 1
+    assert (reopened.total, reopened.sold, reopened.written_off, reopened.available) == (3, 1, 1, 1)
+    assert reopened.showcase_quantity == 1
+    assert reopened == before
+
+    with sqlite3.connect(one_alma_repository.database) as connection:
+        assert list(connection.iterdump()) == stored_before
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+@pytest.mark.parametrize("indices, sold, available, amount", [([1], 1, 1, "100.25"), ([1, 0], 2, 0, "200.50")])
 def test_checkboxes_count_individual_units(repository, indices, sold, available, amount):
     product = repository.snapshot().products[0]
 
     inventories = [repository.set_sold(product.units[index].id, True) for index in indices]
 
     inventory = inventories[-1]
-    assert (inventory.sold, inventory.available) == (sold, 50 - sold)
+    assert (inventory.sold, inventory.available) == (sold, 6 - sold)
     assert (inventory.products[0].sold_count, inventory.products[0].available) == (sold, available)
     assert inventory.valuations[0].sold == Decimal(amount)
 
@@ -78,11 +104,11 @@ def test_repeat_sale_is_idempotent_and_survives_new_repository(repository):
     repository.set_sold(unit.id, True)
 
     reopened = InventoryRepository(repository.database).snapshot()
-    assert (reopened.total, reopened.sold, reopened.available) == (50, 1, 49)
+    assert (reopened.total, reopened.sold, reopened.available) == (6, 1, 5)
 
 
 def test_unknown_price_is_counted_separately_not_as_zero(repository):
-    product = repository.snapshot().products[3]
+    product = repository.snapshot().products[1]
 
     inventory = repository.set_sold(product.units[0].id, True)
 
@@ -91,13 +117,13 @@ def test_unknown_price_is_counted_separately_not_as_zero(repository):
     assert inventory.valuations[0].sold == Decimal("305.50")
 
 
-def test_concurrent_first_requests_seed_once(tmp_path):
+def test_concurrent_first_requests_create_empty_database(tmp_path):
     path = tmp_path / "concurrent.sqlite3"
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         inventories = list(pool.map(lambda _: InventoryRepository(path).snapshot(), range(4)))
 
-    assert all(inventory.total == 50 for inventory in inventories)
+    assert all(inventory.products == () and inventory.total == 0 for inventory in inventories)
 
 
 def test_concurrent_sales_do_not_lose_updates(repository):
@@ -114,7 +140,7 @@ def test_create_adds_product_fields_and_quantity(repository, new_product):
 
     inventory = repository.snapshot()
     product = inventory.products[-1]
-    assert (inventory.total, product.cells[1], product.cells[4]) == (53, "0007", "09.2028")
+    assert (inventory.total, product.cells[1], product.cells[4]) == (9, "0007", "09.2028")
 
 
 def test_edit_preserves_sales_and_updates_financial_totals(repository, new_product):
@@ -154,7 +180,7 @@ def test_quantity_cannot_be_lower_than_sold_and_change_rolls_back(repository, ne
         repository.update_product(product.id, replace(new_product, name="Не должно сохраниться", quantity=1))
 
     assert repository.snapshot().products[-1].cells[2] == new_product.name
-    assert repository.snapshot().total == 53
+    assert repository.snapshot().total == 9
 
 
 def test_import_matches_article_volume_expiry_and_preserves_existing_fields(repository, new_product):
@@ -168,11 +194,11 @@ def test_import_matches_article_volume_expiry_and_preserves_existing_fields(repo
     inventory = repository.snapshot()
     updated = inventory.products[-2]
     assert result == ImportResult(added=1, updated=1)
-    assert (len(inventory.products), inventory.total) == (27, before.total + 5)
+    assert (len(inventory.products), inventory.total) == (5, before.total + 5)
     assert updated.cells == first.cells
     assert updated.units[:3] == first.units
     assert len(updated.units) == 5 and updated.showcase_quantity == 2
-    assert inventory.products[-1].cells[:2] == ("27", "NEW")
+    assert inventory.products[-1].cells[:2] == ("5", "NEW")
     assert inventory.products[:-2] == before.products[:-1]
 
 
@@ -222,7 +248,7 @@ def test_different_batch_gets_separate_automatic_position(repository, new_produc
     after = repository.snapshot()
     assert result == ImportResult(added=1, updated=0)
     assert after.products[:-1] == before.products
-    assert after.products[-1].cells[0] == "27"
+    assert after.products[-1].cells[0] == "5"
     assert after.total == before.total + 3
 
 
@@ -252,13 +278,13 @@ def test_overflow_rolls_back_additions_history_receipt_and_sequences(repository,
         assert list(connection.iterdump()) == stored_before
 
 
-def test_import_validates_all_fields_before_changing_database(repository, new_product):
+def test_import_validates_all_fields_before_changing_database(one_alma_repository, new_product):
     products = [new_product, replace(new_product, position=1, market_price="-1")]
 
     with pytest.raises(ValueError, match="Цена"):
-        repository.import_products(products)
+        one_alma_repository.import_products(products)
 
-    assert not repository.database.exists()
+    assert not one_alma_repository.database.exists()
 
 
 def test_concurrent_imports_of_same_delivery_do_not_add_twice(repository, new_product):
@@ -268,7 +294,7 @@ def test_concurrent_imports_of_same_delivery_do_not_add_twice(repository, new_pr
     inventory = repository.snapshot()
     assert sum(result.added for result in results) == 1
     assert sum(result.already_imported for result in results) == 3
-    assert (len(inventory.products), inventory.total) == (26, 53)
+    assert (len(inventory.products), inventory.total) == (4, 9)
 
 
 def test_distinct_identical_deliveries_are_both_added(repository, new_product):
@@ -313,7 +339,7 @@ def test_manual_creation_assigns_position_inside_transaction(repository, new_pro
             pool.map(lambda _: InventoryRepository(repository.database).add_product(replace(new_product, position=1)), range(4))
         )
 
-    assert [product.cells[0] for product in repository.snapshot().products[-4:]] == ["26", "27", "28", "29"]
+    assert [product.cells[0] for product in repository.snapshot().products[-4:]] == ["4", "5", "6", "7"]
 
 
 def test_bulk_delete_is_atomic_when_any_product_is_missing(repository):
@@ -361,16 +387,19 @@ def test_sort_preserves_all_products_and_totals(repository, column, descending):
     sorted_inventory = inventory.sorted_by(column, descending)
 
     assert {product.id for product in sorted_inventory.products} == {product.id for product in inventory.products}
-    assert sorted_inventory.total == 50
+    assert sorted_inventory.total == 6
     assert sorted_inventory.valuations == inventory.valuations
 
 
 @pytest.mark.parametrize(
     "column, descending, expected",
-    [(0, False, ["1", "2", "3"]), (0, True, ["25", "24", "23"]), (4, False, ["04.2025"]), (4, True, ["10.2028"])],
+    [(0, False, ["1", "2", "10"]), (0, True, ["10", "2", "1"]), (4, False, ["04.2027"]), (4, True, ["10.2028"])],
 )
 def test_numeric_and_date_sort_order(repository, column, descending, expected):
     inventory = repository.snapshot()
+    last_product = inventory.products[-1]
+    last_product = replace(last_product, cells=("10", *last_product.cells[1:]))
+    inventory = replace(inventory, products=(*inventory.products[:-1], last_product))
 
     sorted_inventory = inventory.sorted_by(column, descending)
 
@@ -388,21 +417,21 @@ def test_missing_prices_are_sorted_last(repository, descending):
 
 def test_sold_sort_order(repository):
     inventory = repository.snapshot()
-    updated = repository.set_sold(inventory.products[5].units[0].id, True)
+    updated = repository.set_sold(inventory.products[2].units[0].id, True)
 
     sorted_inventory = updated.sorted_by(8, True)
 
-    assert sorted_inventory.products[0].id == inventory.products[5].id
+    assert sorted_inventory.products[0].id == inventory.products[2].id
 
 
 @pytest.mark.parametrize("price", ["-1", "NaN", "Infinity", "10,345", "=1+1", "abc"])
-def test_invalid_prices_rejected_before_database_mutation(repository, new_product, price):
+def test_invalid_prices_rejected_before_database_mutation(one_alma_repository, new_product, price):
     invalid = replace(new_product, central_bank_price=price)
 
-    with pytest.raises(ValueError):
-        repository.add_product(invalid)
+    with pytest.raises(ValueError, match="Цена"):
+        one_alma_repository.add_product(invalid)
 
-    assert not repository.database.exists()
+    assert not one_alma_repository.database.exists()
 
 
 def test_pdf_contains_every_product_and_current_counts_and_cb_amounts(repository):
@@ -414,8 +443,8 @@ def test_pdf_contains_every_product_and_current_counts_and_cb_amounts(repository
     reader = PdfReader(BytesIO(pdf))
     text = "\n".join(page.extract_text() for page in reader.pages)
     assert pdf.startswith(b"%PDF-")
-    assert "Всего товаров: 50. Продано: 1. Списано: 0. В наличии: 49." in text
-    assert "63 946,54" in text and "1 343,43" in text and "62 603,11" in text
+    assert "Всего товаров: 6. Продано: 1. Списано: 0. В наличии: 5." in text
+    assert "912,50" in text and "100,25" in text and "812,25" in text
     assert "Стоимость по цене TheOneAlma +10%" in text
     assert "TheOneAlma" in text and "+10%" in text
     assert "Цена по ЦБ РФ на 27.05" not in text

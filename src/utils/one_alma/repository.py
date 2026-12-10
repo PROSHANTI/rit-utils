@@ -20,6 +20,8 @@ from .models import (
     Sale,
     Writeoff,
     format_cents,
+    payment_customer_group,
+    payment_customer_key,
     product_key,
     shipment_fingerprint,
 )
@@ -42,6 +44,10 @@ class InventoryRepository:
         if type(quantity) is not int or not 1 <= quantity <= 1000:
             raise ValueError("Укажите целое количество от 1 до 1000.")
         customer = customer.strip()
+
+        if not customer:
+            raise ValueError("Укажите, кому продан товар.")
+
         if len(customer) > 200:
             raise ValueError("В поле «Кому» можно ввести до 200 символов.")
         normalized = NewProduct._format_price(unit_price)
@@ -68,11 +74,28 @@ class InventoryRepository:
             ).fetchall()
             if quantity > len(available):
                 raise ValueError(f"Можно продать не больше {len(available)} шт. Обновите остаток.")
+            known_groups = {
+                payment_customer_key(row["customer"]): row["payment_group"]
+                for row in connection.execute(
+                    "SELECT customer,payment_group FROM one_alma_sales WHERE payment_group IS NOT NULL ORDER BY id"
+                )
+            }
+            payment_group = payment_customer_group(customer, known_groups)
             created_at = datetime.now(UTC).isoformat()
             cursor = connection.execute(
-                """INSERT INTO one_alma_sales(product_id,cells_json,customer,quantity,price_cents,created_at,request_id)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (product_id, json.dumps(cells, ensure_ascii=False), customer, quantity, price, created_at, request_id),
+                """INSERT INTO one_alma_sales
+                   (product_id,cells_json,customer,quantity,price_cents,created_at,request_id,payment_group)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    product_id,
+                    json.dumps(cells, ensure_ascii=False),
+                    customer,
+                    quantity,
+                    price,
+                    created_at,
+                    request_id,
+                    payment_group,
+                ),
             )
             sale_id = cursor.lastrowid
             unit_ids = [row["id"] for row in available[:quantity]]
@@ -542,7 +565,7 @@ class InventoryRepository:
             );
             CREATE INDEX IF NOT EXISTS one_alma_history_product ON one_alma_history(product_id,id);
             """)
-        # Serialize the first import across concurrent requests/processes.
+        # Serialize schema and sequence initialization across concurrent requests/processes.
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(products)")}
@@ -569,24 +592,7 @@ class InventoryRepository:
                 connection.execute(
                     "ALTER TABLE one_alma_history ADD COLUMN writeoff_id INTEGER REFERENCES one_alma_writeoffs(id)"
                 )
-            if connection.execute("SELECT 1 FROM inventory_metadata WHERE key = 'seed_version'").fetchone():
-                InventoryRepository._initialize_sequences(connection)
-                return
-            seed = json.loads(Path(__file__).with_name("products.json").read_text(encoding="utf-8"))
-            for product in seed:
-                cursor = connection.execute(
-                    """INSERT INTO products
-                       (position, article, name, volume, expiry, central_bank_price, wholesale_price, market_price)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    product["cells"],
-                )
-                connection.executemany(
-                    "INSERT INTO product_units (product_id, number) VALUES (?, ?)",
-                    [(cursor.lastrowid, number) for number in range(1, product["quantity"] + 1)],
-                )
-            connection.execute("INSERT INTO inventory_metadata VALUES ('seed_version', '1')")
             InventoryRepository._initialize_sequences(connection)
-        logger.info("Создан начальный учёт OneAlma: %s позиций", len(seed))
 
     @staticmethod
     def _initialize_sequences(connection: sqlite3.Connection) -> None:
