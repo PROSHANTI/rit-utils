@@ -28,6 +28,7 @@ from pptx.util import Inches, Pt
 from src.utils.inventory.models import InventoryItem
 from src.utils.inventory.pdf_export import InventoryPdfExporter as ClinicPdfExporter
 from src.utils.inventory.repository import InventoryRepository as ClinicRepository
+from src.utils.one_alma.models import NewProduct
 from src.utils.one_alma.pdf_export import InventoryPdfExporter, SalesPdfExporter
 from src.utils.one_alma.repository import InventoryRepository
 
@@ -125,16 +126,33 @@ baseline["network_enabled"] = False
 with tempfile.TemporaryDirectory(prefix="one-alma-arm64-") as temporary:
     database = Path(temporary) / "one_alma.sqlite3"
     inventory_repository = InventoryRepository(database)
+    assert inventory_repository.snapshot().products == ()
+
+    for article in ("ARM64-001", "ARM64-002"):
+        inventory_repository.add_product(
+            NewProduct(
+                position=1,
+                article=article,
+                name=f"Тестовый товар {article}",
+                volume="50 мл",
+                expiry="12.2030",
+                central_bank_price="100",
+                wholesale_price="",
+                market_price="",
+                quantity=2,
+            )
+        )
+
     inventory = inventory_repository.snapshot()
-    assert (inventory.total, inventory.sold, inventory.available) == (50, 0, 50)
+    assert (inventory.total, inventory.sold, inventory.available) == (4, 0, 4)
     inventory = inventory_repository.set_sold(inventory.products[0].units[1].id, True)
-    assert (inventory.sold, inventory.available) == (1, 49)
+    assert (inventory.sold, inventory.available) == (1, 3)
     assert InventoryRepository(database).snapshot().sold == 1
     inventory = inventory_repository.set_showcase_quantity(inventory.products[0].id, 1)
     assert InventoryRepository(database).snapshot().showcase_quantity == 1
     inventory = inventory_repository.set_sold_count(inventory.products[0].id, 2)
-    assert (inventory.sold, inventory.available, inventory.showcase_quantity) == (2, 48, 0)
-    assert len(inventory.products) == 25
+    assert (inventory.sold, inventory.available, inventory.showcase_quantity) == (2, 2, 0)
+    assert len(inventory.products) == 2
     second_product = inventory.products[1]
     inventory_repository.set_showcase_quantity(second_product.id, 1)
     request_id = "00000000-0000-4000-8000-000000000001"
@@ -150,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix="one-alma-arm64-") as temporary:
     written = inventory_repository.record_writeoff(
         second_product.id, 1, "ARM64 writeoff", "00000000-0000-4000-8000-000000000002"
     )
-    assert (written.sold, written.written_off, written.available) == (2, 1, 47)
+    assert (written.sold, written.written_off, written.available) == (2, 1, 1)
     assert InventoryRepository(database).snapshot() == written
     assert (
         inventory_repository.record_writeoff(second_product.id, 1, "ARM64 writeoff", "00000000-0000-4000-8000-000000000002")
