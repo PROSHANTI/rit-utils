@@ -81,7 +81,6 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .confirm-dialog { width: min(480px, calc(100vw - 28px)); }
 .confirm-actions { display: flex; gap: 12px; margin-top: 30px; }
 .confirm-actions button { flex: 1; }
-.clinic-inventory-page .footer { background: #0a0a0af2; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .inventory-search-tools { display: flex; align-items: center; justify-content: flex-end; padding: 12px 20px; }
 .product-search { display: flex; align-items: center; gap: 8px; }

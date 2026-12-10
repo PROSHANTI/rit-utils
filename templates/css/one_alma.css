@@ -63,7 +63,6 @@
 .download-pdf { display: block; padding: 15px; border-radius: 8px; background: linear-gradient(45deg, #ff416c, #ff4b2b); color: #fff; text-align: center; text-decoration: none; font-size: 1.1rem; font-weight: 600; }
 .download-pdf:hover { box-shadow: 0 5px 15px rgba(255, 75, 43, .4); }
 .download-pdf[aria-disabled="true"] { opacity: .6; pointer-events: none; }
-.inventory-page .footer { background: rgba(10, 10, 10, .95); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .inventory-actions { display: flex; gap: 12px; margin-bottom: 24px; }
 .inventory-actions > * { flex: 1; width: auto; margin: 0; }
